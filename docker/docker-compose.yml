@@ -1,0 +1,169 @@
+# =============================================================================
+# docker-compose.yml — Jenkins + Unity Linux Agent
+# =============================================================================
+# Services:
+#   jenkins       — Jenkins LTS controller (JDK 17)
+#   unity-agent   — Linux Docker agent with Unity Editor (game-ci)
+#
+# IMPORTANT — Windows Unity Agent:
+#   The primary build agent (label: 'unity') must be a physical or virtual
+#   Windows machine with Unity Hub and the Unity Editor installed locally.
+#   Docker cannot run Windows-native Unity builds on a Linux host.
+#
+#   The unity-agent service here is for LINUX builds only (WebGL, Android
+#   cross-compile) and is complementary to the Windows agent.
+#
+# Prerequisites:
+#   - Docker 24+ and Docker Compose v2
+#   - A valid Unity .ulf license file at ./unity-license/Unity_lic.ulf
+#     (see Dockerfile.unity-agent for instructions to obtain one)
+#
+# Quick start:
+#   mkdir -p unity-license
+#   cp /path/to/Unity_lic.ulf unity-license/Unity_lic.ulf
+#   docker compose up -d
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # Jenkins Controller
+  # ---------------------------------------------------------------------------
+  jenkins:
+    image: jenkins/jenkins:lts-jdk17
+    container_name: jenkins-controller
+    restart: unless-stopped
+
+    ports:
+      - "8080:8080"     # Web UI
+      - "50000:50000"   # JNLP agent port
+
+    environment:
+      JAVA_OPTS: >-
+        -Xmx2g
+        -Xms512m
+        -Djenkins.install.runSetupWizard=false
+        -Dhudson.security.csrf.GlobalCrumbIssuerConfiguration.DISABLE_CSRF_PROTECTION=false
+
+    volumes:
+      # Persist Jenkins home (jobs, credentials, plugins, build history)
+      - jenkins-home:/var/jenkins_home
+      # Optional: pre-seed with Jenkins Configuration as Code (JCasC)
+      # - ./jenkins/casc.yaml:/var/jenkins_home/casc_configs/casc.yaml:ro
+
+    networks:
+      - jenkins-net
+
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/login"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Unity Linux Agent (game-ci Docker image)
+  # ---------------------------------------------------------------------------
+  # This agent handles Linux-compatible Unity builds:
+  #   - Android  (.apk via Gradle)
+  #   - WebGL    (Emscripten / Wasm)
+  #   - Linux Standalone (if needed)
+  #
+  # This container CANNOT build Windows .exe or macOS .app files.
+  # Use the physical Windows machine (label 'unity') for Windows builds.
+  #
+  # Jenkins node label for this agent should be set to: unity-linux
+  # ---------------------------------------------------------------------------
+  unity-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.unity-agent
+      args:
+        UNITY_VERSION:       "2022.3.61f1"
+        UNITY_TARGET:        "android"
+        UNITY_IMAGE_VERSION: "3"
+        JENKINS_UID:         "1000"
+        JENKINS_GID:         "1000"
+    image: unity-jenkins-agent:2022.3.61f1-android
+    container_name: unity-agent-linux
+    restart: unless-stopped
+
+    environment:
+      # Set these in a .env file next to this docker-compose.yml
+      # Do NOT commit secrets to source control
+      JENKINS_URL:        ${JENKINS_URL:-http://jenkins:8080}
+      JENKINS_AGENT_NAME: ${JENKINS_AGENT_NAME:-unity-linux}
+      JENKINS_SECRET:     ${JENKINS_SECRET:-REPLACE_WITH_SECRET_FROM_JENKINS}
+      JAVA_OPTS: "-Xmx2g"
+
+    volumes:
+      # -----------------------------------------------------------------------
+      # Unity license file (read-only volume mount)
+      # -----------------------------------------------------------------------
+      # Personal license: obtain via https://license.unity3d.com/manual
+      # Pro license: use -serial activation in Jenkinsfile instead
+      #
+      # Create the directory and place your .ulf file here:
+      #   mkdir -p docker/unity-license
+      #   cp /path/to/Unity_lic.ulf docker/unity-license/Unity_lic.ulf
+      - ./unity-license/Unity_lic.ulf:/root/.local/share/unity3d/Unity/Unity_lic.ulf:ro
+      # Persistent workspace (avoids re-importing assets on every build)
+      - unity-agent-workspace:/home/jenkins/workspace
+
+    networks:
+      - jenkins-net
+
+    depends_on:
+      jenkins:
+        condition: service_healthy
+
+    # Resource limits — tune to your host machine capacity
+    deploy:
+      resources:
+        limits:
+          cpus:   "4"
+          memory: "8g"
+        reservations:
+          cpus:   "1"
+          memory: "2g"
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  # Jenkins controller data (jobs, credentials, build history, plugins)
+  jenkins-home:
+    driver: local
+
+  # Unity Linux agent workspace cache
+  unity-agent-workspace:
+    driver: local
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  jenkins-net:
+    driver: bridge
+
+# =============================================================================
+# Post-startup checklist
+# =============================================================================
+# 1. docker compose up -d
+# 2. Get initial admin password:
+#      docker exec jenkins-controller \
+#        cat /var/jenkins_home/secrets/initialAdminPassword
+# 3. Open http://localhost:8080 and complete setup wizard.
+# 4. Install plugins: Pipeline, Git, JUnit, HTML Publisher, HTTP Request,
+#    Credentials, Workspace Cleanup, Timestamper
+# 5. Create node:
+#      Manage Jenkins > Nodes > New Node
+#      Name: unity-linux  |  Type: Permanent Agent  |  Labels: unity-linux
+#      Launch method: Launch agent by connecting it to the controller (JNLP)
+# 6. Copy the generated secret token.
+# 7. Create .env file beside this docker-compose.yml:
+#      JENKINS_URL=http://jenkins:8080
+#      JENKINS_AGENT_NAME=unity-linux
+#      JENKINS_SECRET=<paste secret here>
+# 8. docker compose restart unity-agent
+# =============================================================================

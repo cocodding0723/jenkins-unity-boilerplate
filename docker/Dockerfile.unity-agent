@@ -1,0 +1,133 @@
+# =============================================================================
+# Dockerfile.unity-agent
+# =============================================================================
+# Docker image that combines a game-ci Unity Editor with a Jenkins inbound
+# agent so that this container can register itself with a Jenkins controller.
+#
+# Base image:  unityci/editor (game-ci project — https://game.ci)
+# Target tag:  ubuntu-2022.3.61f1-android-3
+#              Change the tag to match your Unity version and target platform.
+#              See available tags: https://hub.docker.com/r/unityci/editor/tags
+#
+# LICENSE REQUIREMENT:
+#   Unity requires a valid activated license even in headless/batch mode.
+#   This image does NOT embed a license. You must provide one at runtime by
+#   volume-mounting a .ulf file:
+#
+#     docker run \
+#       -v /path/to/Unity_lic.ulf:/root/.local/share/unity3d/Unity/Unity_lic.ulf:ro \
+#       unity-agent
+#
+#   How to obtain a personal .ulf file:
+#     1. Run: unity-editor -batchmode -nographics -createManualActivationFile -logFile /dev/stdout
+#     2. Upload the generated .alf file to https://license.unity3d.com/manual
+#     3. Download the resulting .ulf file
+#   See: https://game.ci/docs/github/activation
+# =============================================================================
+
+# --- Stage 1: Unity Editor base with Android support -------------------------
+ARG UNITY_VERSION=2022.3.61f1
+ARG UNITY_TARGET=android
+ARG UNITY_IMAGE_VERSION=3
+
+FROM unityci/editor:ubuntu-${UNITY_VERSION}-${UNITY_TARGET}-${UNITY_IMAGE_VERSION}
+
+LABEL maintainer="YOUR_PROJECT_NAME CI/CD"
+LABEL unity.version="${UNITY_VERSION}"
+LABEL unity.target="${UNITY_TARGET}"
+LABEL description="Jenkins inbound agent with Unity ${UNITY_VERSION} (${UNITY_TARGET})"
+
+# =============================================================================
+# System dependencies
+# =============================================================================
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Java 17 runtime for Jenkins agent.jar
+    openjdk-17-jre-headless \
+    # General utilities
+    curl \
+    wget \
+    git \
+    git-lfs \
+    zip \
+    unzip \
+    jq \
+    # Android SDK extras (sdkmanager dependencies)
+    lib32z1 \
+    lib32stdc++6 \
+    libc6-i386 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# =============================================================================
+# Jenkins inbound agent setup
+# =============================================================================
+ARG JENKINS_AGENT_VERSION=3206.vb_15dcf73f6a_9
+
+# Download agent.jar from the Jenkins update center
+RUN mkdir -p /usr/share/jenkins \
+    && curl -sL \
+       "https://repo.jenkins-ci.org/public/org/jenkins-ci/main/remoting/${JENKINS_AGENT_VERSION}/remoting-${JENKINS_AGENT_VERSION}.jar" \
+       -o /usr/share/jenkins/agent.jar \
+    && chmod 755 /usr/share/jenkins/agent.jar
+
+# =============================================================================
+# Jenkins user (uid 1000 — matches host jenkins user for volume permissions)
+# =============================================================================
+ARG JENKINS_UID=1000
+ARG JENKINS_GID=1000
+
+RUN groupadd -g ${JENKINS_GID} jenkins \
+    && useradd -u ${JENKINS_UID} -g jenkins -m -s /bin/bash jenkins
+
+# Give jenkins user ownership of Unity license dir (volume mount target)
+RUN mkdir -p /root/.local/share/unity3d/Unity \
+    && chown -R jenkins:jenkins /root/.local/share/unity3d
+
+# =============================================================================
+# Android SDK extras (optional)
+# =============================================================================
+# The game-ci android image already ships the Android SDK.
+# Uncomment below to install additional API levels / build tools / NDK.
+#
+# ENV ANDROID_SDK_ROOT=/opt/android-sdk
+# RUN ${ANDROID_SDK_ROOT}/tools/bin/sdkmanager \
+#     "platforms;android-34" \
+#     "build-tools;34.0.0" \
+#     "ndk;25.1.8937393" \
+#     --sdk_root=${ANDROID_SDK_ROOT} \
+#     && yes | ${ANDROID_SDK_ROOT}/tools/bin/sdkmanager --licenses
+
+# =============================================================================
+# Workspace
+# =============================================================================
+ENV JENKINS_HOME=/home/jenkins
+RUN mkdir -p ${JENKINS_HOME}/workspace \
+    && chown -R jenkins:jenkins ${JENKINS_HOME}
+
+WORKDIR ${JENKINS_HOME}
+USER jenkins
+
+# =============================================================================
+# Entry point
+# =============================================================================
+# Runs the Jenkins inbound agent.
+# Required environment variables at runtime:
+#   JENKINS_URL        — e.g. http://jenkins:8080
+#   JENKINS_AGENT_NAME — name as configured in Jenkins node settings
+#   JENKINS_SECRET     — secret token from Jenkins node configuration page
+#
+# Example:
+#   docker run \
+#     -e JENKINS_URL=http://jenkins:8080 \
+#     -e JENKINS_AGENT_NAME=unity-linux \
+#     -e JENKINS_SECRET=<secret> \
+#     -v /srv/unity-license/Unity_lic.ulf:/root/.local/share/unity3d/Unity/Unity_lic.ulf:ro \
+#     unity-agent
+
+CMD ["java", "-jar", "/usr/share/jenkins/agent.jar", \
+     "-url",     "${JENKINS_URL}", \
+     "-name",    "${JENKINS_AGENT_NAME}", \
+     "-secret",  "${JENKINS_SECRET}", \
+     "-workDir", "/home/jenkins/workspace"]
